@@ -85,10 +85,11 @@ class Momentum(Strategy):
 ```
 
 ```bash
+sltp data login --token <key>
 sltp backtest momentum.py --start 2014-01-01 --chart
 ```
 
-That prints the hooks, the metrics, the trade list, and writes an SVG equity curve with a buy-and-hold SPY line for reference. The rest of this document goes through the pieces in the order you will actually touch them.
+Get the key from Settings in the SLTP app. Log in at sltp-app.com first, then paste it into the login line. You only do this once. That prints the hooks, the metrics, the trade list, and writes an SVG equity curve with a buy-and-hold SPY line for reference. The rest of this document goes through the pieces in the order you will actually touch them.
 
 ## Writing a strategy
 
