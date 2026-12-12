@@ -573,6 +573,23 @@ def _command_data_status() -> int:
     return 0
 
 
+# `sltp data login`: keep one API token for the private data link route.
+def _command_data_login(args) -> int:
+    from sltp.market import remote as _remote
+
+    if args.clear:
+        _remote.save_token("")
+        print("signed out: the data token is forgotten")
+        return 0
+    token = (args.token or "").strip()
+    if not token:
+        print("error: give --token <key> or use --clear", file=sys.stderr)
+        return 1
+    _remote.save_token(token)
+    print("signed in: the data token is stored for `sltp data update`")
+    return 0
+
+
 # `sltp data update`: pull every bundle from R2, whatever auto says.
 def _command_data_update() -> int:
     from sltp.market import remote as _remote
@@ -655,6 +672,8 @@ def _command_data(args) -> int:
         return _command_data_status()
     if action == "update":
         return _command_data_update()
+    if action == "login":
+        return _command_data_login(args)
     if action == "auto":
         _config.set_auto_update(args.state == "on")
         print(f"auto-update {args.state}")
@@ -763,6 +782,9 @@ def build_parser() -> argparse.ArgumentParser:
     data_sub = data.add_subparsers(dest="data_command", metavar="ACTION")
     data_sub.add_parser("status", help="show the bar source and freshness (the default)")
     data_sub.add_parser("update", help="download the latest bars from R2 now")
+    login = data_sub.add_parser("login", help="save the API token for private data")
+    login.add_argument("--token", metavar="KEY", help="a Supabase session or an sltp_ key")
+    login.add_argument("--clear", action="store_true", help="forget the saved token")
     auto = data_sub.add_parser("auto", help="turn background refresh on or off")
     auto.add_argument("state", choices=["on", "off"], help="on: refresh every run (default); off: stay offline")
     use = data_sub.add_parser("use", help="read bars from your own directory")

@@ -9,15 +9,11 @@
 import mmap
 
 import numpy as np
-import pyarrow.parquet as pq
 
-from sltp.market.layout import CATALOG_NAME, symbol_data_dir
-from sltp.market import index, layout
+from sltp.market import index, layout, meta
 
 
 # -------- Choices --------
-# The catalogue columns the selections need; the rest of the table is long text.
-FIELDS: tuple = ("Symbol", "Universe", "Market", "Category")
 EQUITY: str = "stock"
 FOREIGN: str = "INTERNATIONAL"
 _CACHE: dict = {}
@@ -102,16 +98,22 @@ def international(market: str | None = None) -> Panel:
 def reset() -> None:
     _CACHE.clear()
     index.forget()
+    meta.forget()
 
 
 # The catalogue rows as plain dicts, so a caller can read categories and names.
 def catalogue() -> list:
-    return _catalog()
+    return meta.rows()
+
+
+# The symbols carrying any of the given categories, in the catalogue's own order.
+def symbols_in_categories(categories) -> list:
+    return meta.categorized(categories)
 
 
 # Every market label the catalogue uses, so a caller can spell a selection without guessing.
 def catalogue_markets() -> set:
-    return _markets()
+    return meta.markets()
 
 
 # A panel of the tickers whose catalogue rows match every given field.
@@ -190,36 +192,9 @@ def _ensure_index(market: str) -> None:
 # The symbols whose catalogue row matches every given field, as a set.
 def _matching(universe: str | None = None, category: str | None = None,
               market: str | None = None) -> set:
-    wanted: set = set()
-    for row in _catalog():
-        if universe is not None and row["Universe"] != universe:
-            continue
-        if category is not None and row["Category"] != category:
-            continue
-        if market is not None and row["Market"] != market:
-            continue
-        wanted.add(str(row["Symbol"]))
-    return wanted
-
-
-# The catalogue's market labels, so a misspelled filter fails loudly instead of empty.
-def _markets() -> set:
-    if "markets" not in _CACHE:
-        _CACHE["markets"] = {str(row["Market"]) for row in _catalog()}
-    return _CACHE["markets"]
-
-
-# The catalogue columns above, read once and kept as plain dicts.
-def _catalog() -> list:
-    if "catalog" in _CACHE:
-        return _CACHE["catalog"]
-    path = symbol_data_dir() / CATALOG_NAME
-    if not path.is_file():
-        raise RuntimeError(
-            f"{path} is missing, so no symbol has a name or a market. Run `sltp data update`, "
-            f"or point at a data folder with `sltp data use <dir>`."
-        )
-    table = pq.read_table(path, columns=list(FIELDS))
-    columns = [table.column(name).to_pylist() for name in FIELDS]
-    _CACHE["catalog"] = [dict(zip(FIELDS, values)) for values in zip(*columns)]
-    return _CACHE["catalog"]
+    columns = meta.columns()
+    keep = np.ones(columns["Symbol"].size, dtype=bool)
+    for name, wanted in (("Universe", universe), ("Category", category), ("Market", market)):
+        if wanted is not None:
+            keep &= columns[name] == wanted
+    return set(columns["Symbol"][keep].tolist())

@@ -8,6 +8,9 @@
 # -------- Imports --------
 import json
 import os
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from collections.abc import Callable
@@ -18,6 +21,19 @@ from pathlib import Path
 # Public bucket URL, straight at the R2 custom domain: R2 serves the keys itself, so no
 # worker sits in front. Readers never authenticate; upload tokens stay on your machine.
 REMOTE_BASE_URL: str = "https://data.sltp-app.com"
+# The signed link route on Render: GET {link}?key=<r2 key> with a Bearer token.
+# It returns JSON {"url": "<signed r2 url>"} good for about 60 seconds.
+# Used when no override or env var is set, so installs work without setup.
+DEFAULT_LINK_URL: str = "https://api.sltp-app.com/api/data/link"
+LINK_ENV_VAR: str = "SLTP_DATA_LINK_URL"
+# The token sent as Bearer to the link route: a Supabase session or an sltp_ key.
+TOKEN_ENV_VAR: str = "SLTP_API_TOKEN"
+# Where `sltp data login` keeps the token, outside the cache so prune never eats it.
+TOKEN_PATH = Path.home() / ".sltp" / "token"
+# How long one signed link is reused when the route omits expires_in.
+LINK_TTL_S: int = 50
+# Refresh early so Range reads never touch an expired link.
+LINK_SAFETY_S: int = 30
 # The bucket refuses the stock urllib user agent, so every request names us.
 USER_AGENT: str = "sltp"
 # Small file naming which bundles exist and what data version they belong to.
@@ -47,6 +63,11 @@ _MANIFEST: dict | None = None
 # The browser's download function, set once at startup. The desktop never sets it,
 # so the CLI always uses the urllib default below.
 _FETCH: Callable | None = None
+# Explicit overrides for the link route and the token, set by CLI login or tests.
+_LINK_ENDPOINT: str | None = None
+_AUTH_TOKEN: str | None = None
+# One signed URL per key plus its expiry, so Range reads reuse one link.
+_LINK_CACHE: dict = {}
 
 
 # -------- Fetching --------
@@ -61,6 +82,114 @@ def set_fetch(fetch: Callable) -> None:
 def reset_fetch() -> None:
     global _FETCH
     _FETCH = None
+
+
+# Use this link route for later downloads, or None for the public bucket path.
+def set_link_endpoint(url: str | None) -> None:
+    global _LINK_ENDPOINT
+    _LINK_ENDPOINT = (url or "").rstrip("/") or None
+    _LINK_CACHE.clear()
+
+
+# Use this Bearer token for the link route in this process.
+def set_auth_token(token: str | None) -> None:
+    global _AUTH_TOKEN
+    _AUTH_TOKEN = token or None
+    _LINK_CACHE.clear()
+
+
+# Drop cached signed links so the next read asks Render again.
+def reset_link_cache() -> None:
+    _LINK_CACHE.clear()
+
+
+# The link route in use: explicit override, env var, then the default API.
+def _link_base() -> str:
+    if _LINK_ENDPOINT:
+        return _LINK_ENDPOINT
+    return os.environ.get(LINK_ENV_VAR, "").rstrip("/") or DEFAULT_LINK_URL
+
+
+# The Bearer token in use: explicit override, environment, then the login file.
+def _auth_token() -> str:
+    if _AUTH_TOKEN:
+        return _AUTH_TOKEN
+    raw = os.environ.get(TOKEN_ENV_VAR, "").strip()
+    if raw:
+        return raw
+    try:
+        saved = TOKEN_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return saved
+
+
+# Save a login token for later runs; empty clears it.
+def save_token(token: str) -> Path:
+    TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cleaned = token.strip()
+    if cleaned:
+        TOKEN_PATH.write_text(cleaned + "\n", encoding="utf-8")
+    else:
+        TOKEN_PATH.unlink(missing_ok=True)
+    _LINK_CACHE.clear()
+    return TOKEN_PATH
+
+
+# Ask Render for a dying link to one key. The reply holds url and expires_in.
+# Missing route or keys fall back to the public bucket during the changeover.
+def _signed_url(key: str) -> str:
+    base = _link_base()
+    if not base:
+        return f"{REMOTE_BASE_URL}/{key}"
+    token = _auth_token()
+    if not token:
+        return f"{REMOTE_BASE_URL}/{key}"
+    cached = _LINK_CACHE.get(key)
+    if cached and cached[1] > time.time():
+        return cached[0]
+    query = urllib.parse.quote(key, safe="")
+    request = urllib.request.Request(
+        f"{base}?key={query}",
+        headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(request) as response:
+            body = response.read().decode("utf-8")
+    except urllib.error.HTTPError as error:
+        if error.code in (404, 503):
+            return f"{REMOTE_BASE_URL}/{key}"
+        if error.code == 401:
+            raise RuntimeError("login expired: run `sltp data login --token <key>` again") from error
+        if error.code == 400:
+            raise RuntimeError(f"bad data key {key}: the route refuses it") from error
+        if error.code == 429:
+            raise RuntimeError("link rate capped: wait a minute and retry") from error
+        raise RuntimeError(f"link route refused {key}: HTTP {error.code}") from error
+    url = ""
+    ttl = LINK_TTL_S
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            url = str(parsed.get("url") or "")
+            seen = parsed.get("expires_in")
+            if isinstance(seen, (int, float)) and seen > 0:
+                ttl = max(5, int(seen) - LINK_SAFETY_S)
+    except ValueError:
+        url = ""
+    if not url:
+        url = body.strip().strip('"')
+    if not url.startswith("http"):
+        raise RuntimeError(f"link route refused {key}: {body[:200]}")
+    _LINK_CACHE[key] = (url, time.time() + ttl)
+    return url
+
+
+# Read one URL as text with the standard agent header.
+def _read_url(url: str) -> str:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request) as response:
+        return response.read().decode("utf-8")
 
 
 # The explicit hook first, then the browser override, then the urllib default.
@@ -84,12 +213,19 @@ def _default_fetch(url: str, dest: Path) -> None:
 
 
 # One small GET returning decoded text, through the same hook as everything else.
+# A 403 retries once with a fresh link: the cached one likely just expired.
 def _get_text(key: str, fetch=None) -> str:
     fetch = _resolve_fetch(fetch)
     if fetch is _default_fetch:
-        request = urllib.request.Request(f"{REMOTE_BASE_URL}/{key}", headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(request) as response:
-            return response.read().decode("utf-8")
+        try:
+            return _read_url(_signed_url(key))
+        except urllib.error.HTTPError as error:
+            if error.code != 403:
+                raise
+            if not _auth_token():
+                raise RuntimeError("data is private: run `sltp data login --token <key>`") from error
+            _LINK_CACHE.pop(key, None)
+            return _read_url(_signed_url(key))
     tmp = CACHE_ROOT / ".tmp-text"
     tmp.parent.mkdir(parents=True, exist_ok=True)
     fetch(f"{REMOTE_BASE_URL}/{key}", tmp)
@@ -147,8 +283,21 @@ def ensure_local(key: str, cache_root: Path = CACHE_ROOT, fetch=None, size: int 
             f"{dest.name} is not cached and auto-update is off;"
             " run `sltp data update` once or `sltp data auto on` to fetch it"
         )
-    _resolve_fetch(fetch)(f"{REMOTE_BASE_URL}/{key}", dest)
-    return dest
+    fetch = _resolve_fetch(fetch)
+    if fetch is not _default_fetch:
+        fetch(_signed_url(key), dest)
+        return dest
+    try:
+        fetch(_signed_url(key), dest)
+        return dest
+    except urllib.error.HTTPError as error:
+        if error.code != 403:
+            raise
+        if not _auth_token():
+            raise RuntimeError("data is private: run `sltp data login --token <key>`") from error
+        _LINK_CACHE.pop(key, None)
+        fetch(_signed_url(key), dest)
+        return dest
 
 
 # Once per process, compare the cache marker against the published version and
@@ -168,6 +317,8 @@ def _check_version(fetch=None, cache_root: Path = CACHE_ROOT) -> None:
     manifest = read_manifest(fetch)
     wanted = {entry["key"] for entry in manifest["files"]}
     stale = sorted(cache_root.rglob("*.bin")) + sorted(cache_root.rglob("*.index.json"))
+    # metadata.bin is derived from the parquet, so the digests judge it rather than this prune.
+    stale = [path for path in stale if path.name != "metadata.bin"]
     for path in stale:
         if str(path.relative_to(cache_root)) not in wanted:
             path.unlink()

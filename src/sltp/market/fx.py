@@ -5,25 +5,18 @@
 # repeat that quote: real_since() and is_approximate() say exactly where the join is.
 
 # -------- Imports --------
-import json
-
 import numpy as np
-import pyarrow.parquet as pq
 
 from pathlib import Path
 
-from sltp.market.layout import CATALOG_NAME, symbol_data_dir
+from sltp.market import meta
+from sltp.market.layout import FX_NAME, symbol_data_dir
 
 
 # -------- Constants --------
-FX_NAME: str = "fx.parquet"
 # The unit every rate is expressed in; converting USD to USD is the identity.
 BASE: str = "USD"
 EPOCH: np.datetime64 = np.datetime64("1970-01-01")
-# Schema metadata the builder writes: {"GBP": "1998-01-01", ...} of first real quotes.
-REAL_SINCE_KEY: bytes = b"sltp_fx_real_since"
-# Parsed table and catalogue, each keyed by its file signature.
-_CACHE: dict = {}
 
 
 # Where the table lives, next to the symbol catalogue.
@@ -90,43 +83,12 @@ def is_approximate(currency: str, day) -> bool:
 # -------- Reading --------
 # The parsed table: session days, one array per currency, and the first real quotes.
 def _rates() -> tuple:
-    path = fx_path()
-    if not path.is_file():
-        raise RuntimeError(f"{path} is missing; run scripts/build_fx.py once to build it")
-    signature = (str(path), path.stat().st_size, path.stat().st_mtime_ns)
-    entry = _CACHE.get("rates")
-    if entry is not None and entry[0] == signature:
-        return entry[1]
-    table = pq.read_table(path)
-    days = table.column("Date").to_numpy().astype("int64")
-    columns = {name: table.column(name).to_numpy().astype("float64")
-               for name in table.column_names if name != "Date"}
-    starts = _starts(table.schema.metadata)
-    value = (days, columns, starts)
-    _CACHE["rates"] = (signature, value)
-    return value
+    return meta.fx()
 
 
-# The approximation boundary the builder stamped into the schema; empty when absent.
-def _starts(metadata: dict | None) -> dict:
-    if not metadata or REAL_SINCE_KEY not in metadata:
-        return {}
-    return json.loads(metadata[REAL_SINCE_KEY].decode("utf-8"))
-
-
-# Symbol to currency code, read once from the catalogue.
+# Symbol to currency code, from the catalogue parse the rest of the app already holds.
 def _currencies() -> dict:
-    path = Path(symbol_data_dir()) / CATALOG_NAME
-    if not path.is_file():
-        raise RuntimeError(f"{path} is missing; the symbol catalogue is required for FX lookups")
-    signature = (str(path), path.stat().st_size, path.stat().st_mtime_ns)
-    entry = _CACHE.get("currencies")
-    if entry is not None and entry[0] == signature:
-        return entry[1]
-    table = pq.read_table(path, columns=["Symbol", "CurrencyCode"])
-    value = dict(zip(table.column("Symbol").to_pylist(), table.column("CurrencyCode").to_pylist()))
-    _CACHE["currencies"] = (signature, value)
-    return value
+    return meta.currency_map()
 
 
 # A YYYY-MM-DD (or a day count) as days since the epoch.

@@ -6,6 +6,7 @@
 #
 #   MARKET_DATA/
 #     symbol_catalog.parquet        every symbol of every market, one table
+#     metadata.bin                  the same symbols, actions and FX as flat arrays
 #     DAILY/US/*.bin                one bundle per chunk, any size and any name
 #     DAILY/INTERNATIONAL/*.bin     all international markets share one bundle per chunk
 #     1-MINUTE/  1-HOUR/            the intraday tiers, same shape
@@ -29,14 +30,19 @@ BAR_MARKET: str = "US"
 FREQUENCY: str = "DAILY"
 CATALOG_NAME: str = "symbol_catalog.parquet"
 ACTIONS_NAME: str = "actions.parquet"
+FX_NAME: str = "fx.parquet"
+# The derived flat file the read layer uses instead of parsing the parquet above.
+META_NAME: str = "metadata.bin"
 # FREQUENCY is the tier the engine reads by default; any directory name is a valid one.
 INDEX_SUFFIX: str = ".idx"
 
 
 # -------- Resolution --------
 # True when the name is a bar file. Only the suffix is read; the header decides the rest.
+# The derived metadata file shares the suffix but holds no bars, so it never counts.
 def is_bin(name: str) -> bool:
-    return str(name).lower().endswith(".bin")
+    lowered = str(name).lower()
+    return lowered.endswith(".bin") and lowered != META_NAME
 
 
 # The shapes a chosen path may take, most specific first: a market directory, the tier
@@ -217,12 +223,13 @@ def index_path(market: str, freq: str = FREQUENCY, root: Path | None = None) -> 
     return frequency_dir(freq, root) / f"{market}{INDEX_SUFFIX}"
 
 
-# Every .bin file in one directory, whatever it is called.
+# Every bar bundle in one directory, whatever it is called. The name check is shared, so
+# the derived metadata file is excluded here too.
 def _bin_files(directory: Path) -> list:
     if not directory.is_dir():
         return []
     found: list = []
     for entry in sorted(directory.iterdir()):
-        if entry.is_file() and entry.suffix.lower() == ".bin" and entry.stat().st_size > 24:
+        if entry.is_file() and is_bin(entry.name) and entry.stat().st_size > 24:
             found.append(entry)
     return found

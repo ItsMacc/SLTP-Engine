@@ -351,16 +351,23 @@ Every run reads bars from the first source that has them:
 Fresh installs just work: the first run downloads what its dates need, later runs check a version stamp and top up only when R2 moved. Each run records its bar source in `result["stamp"]["data_source"]` (`own:<dir>` or `cache@<version>`), so a number that moved is always explainable. Pin `end_date` and a rerun is byte-identical.
 
 ```bash
-sltp data                 # where am I reading from, and how fresh is it
-sltp data update          # pull the latest bars now
-sltp data auto off        # stay offline; run on whatever is cached (default: on)
-sltp data use ./my_bars   # read your own files instead of the cache
-sltp data use --clear     # forget that and go back to the default
-sltp data check ./my_bars # validate a folder before you trust it
-sltp reset                # forget every setting, behave like a fresh install
+sltp data                        # where am I reading from, and how fresh is it
+sltp data login --token <key>    # paste the key from Settings in the SLTP app
+sltp data update                 # pull the latest bars now (needs the login above)
+sltp data login --clear          # forget the saved token
+sltp data auto off               # stay offline; run on whatever is cached (default: on)
+sltp data use ./my_bars          # read your own files instead of the cache
+sltp data auto off               # run this too, so a run never swaps your files for the cache
+sltp data use --clear            # forget that and go back to the default
+sltp data check ./my_bars        # validate a folder before you trust it
+sltp reset                       # forget every setting, behave like a fresh install
 ```
 
-Bringing your own bars: put one flat bundle per calendar year named `1998.bin`, … plus `actions.parquet` in a folder, then run `sltp data check` on it and `sltp data use` it. Build the bundles from yearly parquet (`Symbol, Date, Open, High, Low, Close, Volume` columns, rows sorted) with `python -m sltp.data.build_flat <parquet dir> <out dir>`. No network, no surprises: with `auto off` the engine never phones home and runs on local files, warning when they go stale instead of failing.
+Sign in once and you stay signed in. The token lives in `~/.sltp/token`. If a download says the login expired, run the login line again with a fresh key.
+
+Bringing your own bars: put one flat bundle per calendar year named `1998.bin`, plus `actions.parquet` in a folder, then run `sltp data check` on it and `sltp data use` it. Build the bundles from yearly parquet (`Symbol, Date, Open, High, Low, Close, Volume` columns, rows sorted) with `python -m sltp.data.build_flat <parquet dir> <out dir>`.
+
+If you use your own files, turn auto off right after `sltp data use`. Otherwise the next run can refresh the cache behind you and you will wonder which files it read. With `auto off` the engine never phones home and runs on local files, warning when they go stale instead of failing.
 
 ## CLI commands
 

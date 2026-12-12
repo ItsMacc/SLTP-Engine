@@ -11,10 +11,9 @@ import mmap
 import threading
 
 import numpy as np
-import pyarrow.parquet as pq
 
 from sltp.market.catalog import ETF, GOLD, STOCK
-from sltp.market import index, layout, service
+from sltp.market import index, layout, meta, service
 from sltp.utils.Dates import labels_from_codes, register, to_code
 from sltp.utils.StockData import StockData
 
@@ -28,8 +27,7 @@ FOREIGN: str = "INTERNATIONAL"
 # Bundle column -> StockData keyword, in the order the bundle stores them.
 FIELDS: tuple = (("open", "opens"), ("high", "highs"), ("low", "lows"),
                  ("close", "closes"), ("vol", "volumes"))
-# The action file beside each market's bundles, and its two kinds.
-ACTIONS: str = "actions.parquet"
+# The two kinds of action the files carry.
 SPLIT: int = 0
 DIVIDEND: int = 1
 EPOCH: np.datetime64 = np.datetime64("1970-01-01")
@@ -159,8 +157,7 @@ def latest_date(markets: list[str] | None = None) -> str:
 def available(category, markets: list[str] | None = None) -> list[str]:
     wanted: tuple = (category,) if isinstance(category, str) else tuple(category)
     held: set = _allowed(markets)
-    return sorted(row["Symbol"] for row in service.catalogue()
-                  if row["Category"] in wanted and row["Symbol"] in held)
+    return sorted(symbol for symbol in service.symbols_in_categories(wanted) if symbol in held)
 
 
 # Company tickers with bars, sorted.
@@ -434,31 +431,9 @@ def _actions(ticker: str, kind: int, start: str | None, end: str | None) -> tupl
     return codes[keep].astype(np.int32, copy=False), table["amount"][window][keep].astype(np.float32, copy=False)
 
 
-# One market's action file as plain arrays, read once per file version.
+# One market's actions as plain arrays, mapped from the derived metadata file.
 def _actions_table(market: str) -> dict | None:
-    path = layout.frequency_dir() / market / ACTIONS
-    if not path.is_file():
-        return None
-    stat = path.stat()
-    signature = (str(path), stat.st_size, stat.st_mtime_ns)
-    entry = _STATE.get("actions")
-    if entry is not None and entry[0] == signature:
-        return entry[1]
-    table = pq.read_table(path, columns=["Symbol", "Date", "Kind", "Amount"])
-    symbols = table.column("Symbol").to_numpy(zero_copy_only=False)
-    order = np.argsort(symbols, kind="stable")
-    ordered = symbols[order]
-    edges = np.flatnonzero(np.r_[True, ordered[1:] != ordered[:-1]])
-    ends = np.r_[edges[1:], len(order)]
-    frame = {
-        "rows": {str(name): (int(first), int(last))
-                 for name, first, last in zip(ordered[edges], edges, ends)},
-        "date": table.column("Date").to_numpy()[order],
-        "kind": table.column("Kind").to_numpy()[order],
-        "amount": table.column("Amount").to_numpy()[order],
-    }
-    _STATE["actions"] = (signature, frame)
-    return frame
+    return meta.actions(market)
 
 
 # The calendar decodes codes on demand, so every session any bundle holds is registered once.

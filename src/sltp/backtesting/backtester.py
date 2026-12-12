@@ -89,9 +89,11 @@ class Backtester:
         self._hook_time: dict[str, float] = {}
         self._hook_calls: dict[str, int] = {}
         self._universe_warned: bool = False
-        # The sorted scan-ticker list behind _bars_on.
-        self._scan_tickers_cache: set[str] = set()
-        self._scan_tickers_sorted: list[str] = []
+        # The scan list behind _bars_on, rebuilt only when the tickers it covers change.
+        self._scan_key: tuple | None = None
+        self._scan_cache: list = []
+        # The universe the last pass wired, so an unchanged one skips the whole check.
+        self._wanted_cache: tuple | None = None
         # Fills ask for today's volume here instead of the manager keeping a second copy of the bars.
         self.manager.set_volume_lookup(self._today_volume)
 
@@ -505,7 +507,10 @@ class Backtester:
             if history is None:
                 self._universe_skipped.add(symbol)
             else:
-                self._tickers[symbol] = _Ticker(history)
+                self._tickers[symbol] = _Ticker(symbol, history)
+        # A new record is not wired for the run yet, and the day's scan list may not hold it.
+        self._wanted_cache = None
+        self._scan_key = None
         self._warn_once_for_unusable_symbols()
 
     # One history for a ticker the cache never saw, cut from the same bulk window so a fill reads no files.
@@ -558,9 +563,15 @@ class Backtester:
 
     # Make sure every ticker the strategy currently wants is loaded.
     def _ensure_universe(self) -> None:
-        wanted: list[str] = list(dict.fromkeys([*self.strategy.tickers, *self.manager.open_tickers]))
-        self._universe_tickers.update(self.strategy.tickers)
-        self._ensure_tickers(wanted)
+        tickers: list[str] = self.strategy.tickers
+        held: set[str] = self.manager.open_tickers
+        signature: tuple = (tuple(tickers), frozenset(held))
+        # The same list and the same book need nothing: the last pass already wired both.
+        if signature == self._wanted_cache:
+            return
+        self._universe_tickers.update(tickers)
+        self._ensure_tickers(list(dict.fromkeys([*tickers, *held])))
+        self._wanted_cache = signature
 
     # Load the given tickers and mark them ready for the day scan.
     def _ensure_tickers(self, tickers: list[str]) -> None:
@@ -571,7 +582,8 @@ class Backtester:
         ]
         if unread:
             for ticker, history in _histories(unread, self.load_start, self.end_date).items():
-                self._tickers[ticker] = _Ticker(history)
+                self._tickers[ticker] = _Ticker(ticker, history)
+            self._scan_key = None
         fresh: list[str] = []
         for ticker in tickers:
             record: _Ticker | None = self._tickers.get(ticker)
@@ -618,26 +630,37 @@ class Backtester:
         end_code = to_code(self.end_date) if self.end_date is not None else codes[-1]
         return codes[(codes >= start_code) & (codes <= end_code)].tolist()
 
-    # Only the active universe, anything still held, and orders about to fill.
-    def _scan_tickers(self) -> set[str]:
-        tickers: set[str] = set(self.strategy.tickers)
-        tickers.update(self.manager.open_tickers)
-        tickers.update(order.ticker for order in self.manager.pending_orders)
-        return tickers
+    # The tickers whose bars the day touches: the active universe, anything still held, and
+    # orders about to fill. Compared as a signature, so an unchanged day rebuilds nothing.
+    def _scan_key_for_today(self) -> tuple:
+        return (
+            tuple(self.strategy.tickers),
+            frozenset(self.manager.open_tickers),
+            tuple(order.ticker for order in self.manager.pending_orders),
+        )
+
+    # The loaded records behind that signature, in a stable order. Built on a change only.
+    def _scan_records(self) -> list:
+        key: tuple = self._scan_key_for_today()
+        if key != self._scan_key:
+            self._scan_key = key
+            tickers: set[str] = set(self.strategy.tickers)
+            tickers.update(self.manager.open_tickers)
+            tickers.update(order.ticker for order in self.manager.pending_orders)
+            self._scan_cache = [
+                record for record in (self._tickers.get(ticker) for ticker in sorted(tickers))
+                if record is not None
+            ]
+        return self._scan_cache
 
     # Collect today's bars. Cursors only advance, so a run touches each ticker's codes once.
-    def _bars_on(self) -> dict[str, tuple[float, float, float, float]]:
+    # Each record keeps one row, refilled in place, so a day allocates only the bar dict.
+    def _bars_on(self) -> dict[str, list[float]]:
         code = self._day_code
-        bars: dict[str, tuple[float, float, float, float]] = {}
-        tickers = self._scan_tickers()
-        if tickers != self._scan_tickers_cache:
-            self._scan_tickers_cache = tickers
-            self._scan_tickers_sorted = sorted(tickers)
-        for ticker in self._scan_tickers_sorted:
-            record: _Ticker | None = self._tickers.get(ticker)
-            if record is None:
-                continue
-            codes = record.arrays[0]
+        bars: dict[str, list[float]] = {}
+        for record in self._scan_records():
+            arrays = record.arrays
+            codes = arrays[0]
             index: int = record.cursor
             length: int = codes.size
             while index < length and codes[index] < code:
@@ -646,12 +669,12 @@ class Backtester:
             if index < length and codes[index] == code:
                 record.index = index
                 record.index_code = code
-                bars[ticker] = (
-                    float(record.arrays[1][index]),
-                    float(record.arrays[2][index]),
-                    float(record.arrays[3][index]),
-                    float(record.arrays[4][index]),
-                )
+                row = record.bar
+                row[0] = float(arrays[1][index])
+                row[1] = float(arrays[2][index])
+                row[2] = float(arrays[3][index])
+                row[3] = float(arrays[4][index])
+                bars[record.key] = row
             else:
                 record.index = None
                 record.index_code = None
@@ -684,7 +707,7 @@ class Backtester:
         return history
 
     # Ask the strategy for entries on every name it may still buy.
-    def _process_tickers(self, bars: dict[str, tuple[float, float, float, float]]) -> None:
+    def _process_tickers(self, bars: dict[str, list[float]]) -> None:
         universe: set[str] = self._universe_tickers
         ordered: list[str] = list(self.strategy.tickers)
         for ticker in self.manager.open_tickers:
@@ -716,7 +739,7 @@ class Backtester:
                                 self._has_resting_exits = True
 
     # Let the strategy close its own positions and queue an exit for the next open.
-    def _process_custom_exits(self, bars: dict[str, tuple[float, float, float, float]]) -> None:
+    def _process_custom_exits(self, bars: dict[str, list[float]]) -> None:
         min_bars: int = self.strategy.MIN_BARS_REQUIRED
         for ticker in self.manager.open_tickers:
             if ticker not in bars:
@@ -736,7 +759,7 @@ class Backtester:
                     self.manager.queue_exit(trade.id)
 
     # Check stop-loss and take-profit levels against today's bar.
-    def _check_resting_exits(self, current_date: str, bars: dict[str, tuple[float, float, float, float]]) -> None:
+    def _check_resting_exits(self, current_date: str, bars: dict[str, list[float]]) -> None:
         if not self._has_resting_exits:
             return
 
@@ -760,12 +783,15 @@ class Backtester:
 # One ticker's bars and the run state that walks them: the arrays the day scan reads, the
 # indicator series the strategy polls, a cursor and today's index.
 class _Ticker:
-    __slots__ = ("history", "arrays", "_series", "cursor", "index", "index_code", "ready")
+    __slots__ = ("key", "history", "arrays", "_series", "bar", "cursor", "index", "index_code", "ready")
 
-    def __init__(self, history: StockData) -> None:
+    def __init__(self, key: str, history: StockData) -> None:
+        self.key = key
         self.history = history
         self.arrays = history.full
         self._series = None
+        # Today's open, high, low and close, refilled every session instead of reallocated.
+        self.bar = [0.0, 0.0, 0.0, 0.0]
         self.cursor = 0
         self.index = None
         self.index_code = None
