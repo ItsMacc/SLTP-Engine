@@ -250,8 +250,8 @@ class Strategy:
         start_idx = max(0, entry_idx - window - 1)
 
         data = trade.history
-        high = data.highss[start_idx:entry_idx + 1]
-        low = data.lowss[start_idx:entry_idx + 1]
+        high = data.highs[start_idx:entry_idx + 1]
+        low = data.lows[start_idx:entry_idx + 1]
         close = data.closes[start_idx:entry_idx + 1]
 
         atr_values = self._atr(high, low, close, window)

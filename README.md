@@ -45,6 +45,17 @@ Requires Python 3.11 or newer.
 pip install sltp
 ```
 
+## Setup
+
+Please create an account at [sltp-app.com](https://sltp-app.com) and copy your API key from Settings. Then run:
+
+```bash
+sltp data login --token <key>
+sltp data update
+```
+
+You do this once. The first line saves the key. The second pulls the bars.
+
 ## Quickstart
 
 Save this as `momentum.py`. It buys the four index ETFs whenever price sits above its twenty-day average, five positions maximum, rebalanced monthly.
@@ -85,11 +96,10 @@ class Momentum(Strategy):
 ```
 
 ```bash
-sltp data login --token <key>
 sltp backtest momentum.py --start 2014-01-01 --chart
 ```
 
-Get the key from Settings in the SLTP app. Log in at sltp-app.com first, then paste it into the login line. You only do this once. That prints the hooks, the metrics, the trade list, and writes an SVG equity curve with a buy-and-hold SPY line for reference. The rest of this document goes through the pieces in the order you will actually touch them.
+That prints the hooks, the metrics, the trade list, and writes an SVG equity curve with a buy-and-hold SPY line for reference. The rest of this document goes through the pieces in the order you will actually touch them.
 
 ## Writing a strategy
 
